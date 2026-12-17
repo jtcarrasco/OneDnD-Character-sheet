@@ -8080,6 +8080,18 @@ function unarmedStrikeDescription(damageLine, saveDc, dcAbility) {
   ].join("\n");
 }
 
+// Local patch (2026-12-17): 2014 characters get the 2014 Unarmed Strike text.
+// In 2014 grappling and shoving are separate Athletics contests that replace
+// one attack, not options of the Unarmed Strike itself.
+function unarmedStrikeDescription2014(description2024) {
+  const m = /^Damage\. .*?on a hit, you deal (.+)\.$/m.exec(description2024 || "");
+  const damageLine = m ? m[1] : "1 + Str. Bludgeoning damage";
+  return [
+    `You make a melee attack with a punch, kick, head-butt or similar blow. On a hit, you deal ${damageLine}.`,
+    "Grapple and Shove are separate special attacks that each replace one attack of the Attack action: an Athletics check against the target's Athletics or Acrobatics. Grapple gives it the Grappled condition; Shove knocks it Prone or pushes it 5 feet away.",
+  ].join("\n");
+}
+
 function computeUnarmedStrikeAction(strMod, dexMod, profBonus, race, monkLevel) {
   const isMonk = monkLevel > 0;
   // "You can use your Dexterity modifier instead of your Strength
@@ -8520,8 +8532,12 @@ async function resyncInventoryEffects(app, mainFile, overrideItems, opts) {
   // nothing equipped at all, and tagged its own "unarmed" source (not
   // "inventory") so it survives being kept/replaced correctly below without
   // getting mixed up with actual equipped-weapon rows.
+  const unarmedAction = computeUnarmedStrikeAction(strMod, dexMod, profBonus, mainFm.race, levelInClass(mainFm, abilitiesFm, "Monk"));
+  if (String(abilitiesFm.rules_edition || "2024").trim() === "2014") {
+    unarmedAction.description = unarmedStrikeDescription2014(unarmedAction.description);
+  }
   generatedActions.push({
-    ...computeUnarmedStrikeAction(strMod, dexMod, profBonus, mainFm.race, levelInClass(mainFm, abilitiesFm, "Monk")),
+    ...unarmedAction,
     source: "unarmed",
     source_id: "unarmed-strike",
   });

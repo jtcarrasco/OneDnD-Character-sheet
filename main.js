@@ -17576,7 +17576,13 @@ class OverviewTracker extends MarkdownRenderChild {
     // so two differently-named weapons never collide) so nothing is drawn
     // twice - only overflow actions (a 4th+ weapon, a damaging cantrip
     // like Sacred Flame, or a non-attack action) land there.
-    const weaponCandidates = (actionsFm.actions_list || []).filter((a) => a && (a.hit || a.damage));
+    // Local patch (2026-12-17): inventory weapons fill the dedicated rows before
+    // Unarmed Strike and other generated attacks, in inventory order.
+    const allAttackActions = (actionsFm.actions_list || []).filter((a) => a && (a.hit || a.damage));
+    const weaponCandidates = [
+      ...allAttackActions.filter((a) => a.source === "inventory"),
+      ...allAttackActions.filter((a) => a.source !== "inventory"),
+    ];
     const weaponRowEntries = new Set(weaponCandidates.slice(0, PDF_WEAPON_FIELDS.length));
 
     // Anything beyond the first 3 is drawn as more of the same shaded
@@ -17585,9 +17591,13 @@ class OverviewTracker extends MarkdownRenderChild {
     // see fieldValues below) so a 4th+ attack looks exactly like the
     // first 3 instead of a plain, unstyled text dump - see
     // planAttackOverflowRows/buildAttackOverflowRowsContent above.
-    const attackOverflowRows = planAttackOverflowRows(
-      (actionsFm.actions_list || []).filter((a) => a && !weaponRowEntries.has(a))
-    );
+    // Local patch (2026-12-17): attacks come before non-attack actions in the
+    // overflow rows, so a 4th weapon is never lost in the "+N more" line.
+    const overflowActions = (actionsFm.actions_list || []).filter((a) => a && !weaponRowEntries.has(a));
+    const attackOverflowRows = planAttackOverflowRows([
+      ...overflowActions.filter((a) => a.hit || a.damage),
+      ...overflowActions.filter((a) => !(a.hit || a.damage)),
+    ]);
 
     // Equipment: everything in the inventory EXCEPT an item that's both
     // equipped and already shown as an attack above (matched by name,

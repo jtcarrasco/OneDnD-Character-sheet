@@ -4393,6 +4393,11 @@ function computeAutomaticProficiencies(fm, abFm, featuresList) {
       else addProficiencyEntry(tools, "Smith's Tools, Brewer's Supplies, or Mason's Tools (choose one)", label);
     } else if (lowerName === "gnomish lineage" && chosen.includes("Rock Gnome")) {
       addProficiencyEntry(tools, "Tinker's Tools", "Rock Gnome");
+    } else if (lowerName.startsWith("tool proficiency:")) {
+      // The "Tool Proficiency: X" rows the starting-features builder writes.
+      const tool = String(feat.name).trim().replace(/^tool proficiency:\s*/i, "");
+      const from = /Granted by (?:the )?(.+?)(?: class| background)?[.(]/i.exec(feat.description || "");
+      if (tool) addProficiencyEntry(tools, tool, from ? from[1].trim() : null);
     }
 
     if (String(feat.category || "").trim() === "Feat") {

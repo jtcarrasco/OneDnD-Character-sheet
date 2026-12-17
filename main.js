@@ -16816,7 +16816,202 @@ function pdfSafeFieldText(value) {
 // by how much the file grew/shrank, only that every object still starts
 // with "N 0 obj" somewhere in the body, which is true regardless of what
 // text is inside any field's value.
-function fillCharacterSheetPdfTemplate(base64Template, fieldValues, attackOverflowRows) {
+// ---- Local patch (2026-12-17): fuller PDF export, closer to D&D Beyond's ----
+// Box sizes (width, height in PDF points) of the template's free-text fields,
+// measured from their /Rect. Used to pick a font size that fits, and to carry
+// overflow (features, equipment) onto page 2 instead of cutting it off.
+const PDF_BOX = {
+  features: [165.1, 369.6], featTraits: [353.6, 204.5], equipment: [119.8, 162.7],
+  treasure: [353.6, 152.3], backstory: [164.4, 370.1], personality: [152.8, 48.6],
+  ideals: [152.8, 34.6], bonds: [152.8, 34.5], flaws: [152.8, 34.6],
+  profs: [165.6, 128.9], allies: [175.6, 218.7],
+};
+const PDF_LINE_HEIGHT = 1.2;
+
+// pdfSafeFieldText turns anything past Latin-1 into "?", so curly quotes and
+// dashes from notes are folded to plain ASCII first.
+function pdfAsciiText(value) {
+  return String(value ?? "")
+    .replace(/[‘’ʼ]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/[–—]/g, "-")
+    .replace(/…/g, "...")
+    .replace(/•/g, "*")
+    .replace(/ /g, " ");
+}
+
+function pdfWrappedLineCount(paragraph, width, fontSize) {
+  if (!paragraph) return 1;
+  const space = helveticaTextWidth(" ", fontSize);
+  let lines = 1;
+  let cur = 0;
+  for (const word of paragraph.split(/ +/)) {
+    const w = helveticaTextWidth(word, fontSize);
+    if (cur === 0) {
+      cur = w;
+      while (cur > width) { lines++; cur -= width; }
+    } else if (cur + space + w <= width) {
+      cur += space + w;
+    } else {
+      lines++;
+      cur = w;
+      while (cur > width) { lines++; cur -= width; }
+    }
+  }
+  return lines;
+}
+
+function pdfTextLineCount(text, width, fontSize) {
+  return String(text).split("\n").reduce((n, para) => n + pdfWrappedLineCount(para, width - 4, fontSize), 0);
+}
+
+function pdfMaxLines(height, fontSize) {
+  return Math.floor((height - 4) / (fontSize * PDF_LINE_HEIGHT));
+}
+
+// Splits blocks (one paragraph each) into the part that fits the box and the
+// rest, breaking the last block between words if it only partly fits.
+function pdfSplitToFit(blocks, box, fontSize) {
+  const [w, h] = box;
+  const maxLines = pdfMaxLines(h, fontSize);
+  const fit = [];
+  let used = 0;
+  let i = 0;
+  for (; i < blocks.length; i++) {
+    const n = pdfTextLineCount(blocks[i], w, fontSize);
+    if (used + n > maxLines) break;
+    fit.push(blocks[i]);
+    used += n;
+  }
+  if (i < blocks.length && used < maxLines) {
+    const words = blocks[i].split(" ");
+    let k = 0;
+    while (k < words.length && pdfTextLineCount(words.slice(0, k + 1).join(" "), w, fontSize) <= maxLines - used) k++;
+    if (k > 0) {
+      fit.push(words.slice(0, k).join(" "));
+      return { fit: fit.join("\n"), rest: [words.slice(k).join(" "), ...blocks.slice(i + 1)].filter((b) => b !== "") };
+    }
+  }
+  return { fit: fit.join("\n"), rest: blocks.slice(i) };
+}
+
+// Largest font size that fits the whole text; at the smallest size, whatever
+// doesn't fit is cut and marked with "...".
+function pdfFitField(text, box, sizes = [9, 8, 7, 6.5, 6]) {
+  const clean = pdfAsciiText(text).trim();
+  if (!clean) return null;
+  for (const fontSize of sizes) {
+    if (pdfTextLineCount(clean, box[0], fontSize) <= pdfMaxLines(box[1], fontSize)) return { text: clean, fontSize };
+  }
+  const fontSize = sizes[sizes.length - 1];
+  const { fit, rest } = pdfSplitToFit(clean.split("\n"), box, fontSize - 0.5);
+  return { text: rest.length ? `${fit} ...` : fit, fontSize };
+}
+
+// Fills one box at fontSize and returns what didn't fit, for the next box.
+function pdfFillFlow(blocks, box, fontSize) {
+  const clean = blocks.map((b) => pdfAsciiText(b));
+  const { fit, rest } = pdfSplitToFit(clean, box, fontSize);
+  return { field: fit ? { text: fit, fontSize } : null, rest };
+}
+
+// The character's backstory: the Notes tab's field if it's filled in,
+// otherwise a "Backstory" callout or heading in the character note itself.
+function extractBackstoryFromNote(markdown) {
+  const lines = String(markdown || "").split("\n");
+  const out = [];
+  const start = lines.findIndex((l) => /^(>+)\s*\[![\w-]+\][+-]?\s*Backstory\s*$/i.test(l) || /^#{1,3}\s+Backstory\s*$/i.test(l));
+  if (start === -1) return "";
+  const callout = /^(>+)/.exec(lines[start]);
+  if (callout) {
+    const depth = callout[1].length;
+    for (let i = start + 1; i < lines.length; i++) {
+      const m = /^(>+)\s?(.*)$/.exec(lines[i]);
+      if (!m || m[1].length < depth) break;
+      if (m[1].length === depth && /^\[!/.test(m[2])) break;
+      out.push(m[1].length === depth ? m[2] : m[1].slice(depth) + m[2]);
+    }
+  } else {
+    const level = /^(#+)/.exec(lines[start])[1].length;
+    for (let i = start + 1; i < lines.length; i++) {
+      const h = /^(#+)\s/.exec(lines[i]);
+      if ((h && h[1].length <= level) || /^---\s*$/.test(lines[i])) break;
+      out.push(lines[i]);
+    }
+  }
+  return cleanMarkdownForPdf(out.join("\n"));
+}
+
+function cleanMarkdownForPdf(text) {
+  return String(text || "")
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2")
+    .replace(/\[\[([^\]]+)\]\]/g, "$1")
+    .replace(/\*\*|__/g, "")
+    .replace(/(^|\s)\*([^*\n]+)\*/g, "$1$2")
+    .replace(/^#+\s*/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function pdfLinkName(entry) {
+  const raw = entry && typeof entry === "object" ? entry.name || entry.link || entry.path || "" : entry;
+  return String(raw || "").replace(/^\[\[|\]\]$/g, "").split("|").pop().split("/").pop().replace(/\.md$/, "").trim();
+}
+
+// Width, height and colour components of a baseline/progressive JPEG, read
+// from its SOF marker. Returns null for anything that isn't a JPEG.
+function jpegInfo(bin) {
+  if (bin.charCodeAt(0) !== 0xff || bin.charCodeAt(1) !== 0xd8) return null;
+  let i = 2;
+  while (i + 9 < bin.length) {
+    if (bin.charCodeAt(i) !== 0xff) { i++; continue; }
+    const marker = bin.charCodeAt(i + 1);
+    const len = (bin.charCodeAt(i + 2) << 8) | bin.charCodeAt(i + 3);
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return {
+        height: (bin.charCodeAt(i + 5) << 8) | bin.charCodeAt(i + 6),
+        width: (bin.charCodeAt(i + 7) << 8) | bin.charCodeAt(i + 8),
+        components: bin.charCodeAt(i + 9),
+      };
+    }
+    i += 2 + len;
+  }
+  return null;
+}
+
+// CHARACTER IMAGE box on page 2 (from its /Rect).
+const PDF_PORTRAIT_RECT = { x: 36.5, y: 130.5, w: 199.2 - 36.5, h: 348.6 - 130.5 };
+
+// Adds the portrait JPEG to page 2 (object 32 in this template: its single
+// /Contents 403 and /XObject dict are matched literally, like page 1's above).
+function addPortraitToPdfBody(body, portrait) {
+  const info = portrait && jpegInfo(portrait);
+  if (!info || !info.width || !info.height) return body;
+  let maxObj = 0;
+  const re = /(?:^|[\r\n])(\d+) 0 obj\b/g;
+  let m;
+  while ((m = re.exec(body))) maxObj = Math.max(maxObj, parseInt(m[1], 10));
+  const imgObj = maxObj + 1;
+  const contentObj = maxObj + 2;
+  const cs = info.components === 1 ? "/DeviceGray" : info.components === 4 ? "/DeviceCMYK /Decode [1 0 1 0 1 0 1 0]" : "/DeviceRGB";
+  const scale = Math.min(PDF_PORTRAIT_RECT.w / info.width, PDF_PORTRAIT_RECT.h / info.height);
+  const dw = info.width * scale;
+  const dh = info.height * scale;
+  // /Rect y is measured from the page top in the template map, PDF space from the bottom.
+  const x = PDF_PORTRAIT_RECT.x + (PDF_PORTRAIT_RECT.w - dw) / 2;
+  const y = 792 - (PDF_PORTRAIT_RECT.y + PDF_PORTRAIT_RECT.h) + (PDF_PORTRAIT_RECT.h - dh) / 2;
+  const ops = `q ${dw.toFixed(2)} 0 0 ${dh.toFixed(2)} ${x.toFixed(2)} ${y.toFixed(2)} cm /PortraitImg Do Q`;
+  const imgText = `${imgObj} 0 obj\n<<\n  /Type /XObject\n  /Subtype /Image\n  /Width ${info.width}\n  /Height ${info.height}\n  /ColorSpace ${cs}\n  /BitsPerComponent 8\n  /Filter /DCTDecode\n  /Length ${portrait.length}\n>>\nstream\n${portrait}\nendstream\nendobj\n`;
+  const contentText = `${contentObj} 0 obj\n<<\n  /Length ${ops.length}\n>>\nstream\n${ops}\nendstream\nendobj\n`;
+  const contentsOld = "  /Contents 403 0 R\n";
+  const xobjOld = "    /XObject <<\n      /Fm0 412 0 R\n    >>";
+  if (body.indexOf(contentsOld) === -1 || body.indexOf(xobjOld) === -1) return body;
+  body = body.replace(contentsOld, `  /Contents [\n    403 0 R\n    ${contentObj} 0 R\n  ]\n`);
+  body = body.replace(xobjOld, `    /XObject <<\n      /Fm0 412 0 R\n      /PortraitImg ${imgObj} 0 R\n    >>`);
+  return body + imgText + contentText;
+}
+
+function fillCharacterSheetPdfTemplate(base64Template, fieldValues, attackOverflowRows, portraitBinary) {
   const raw = Buffer.from(base64Template, "base64").toString("binary");
   const xrefIdx = raw.indexOf("\nxref\n");
   if (xrefIdx === -1) throw new Error("PDF template is missing its xref table.");
@@ -16912,6 +17107,9 @@ function fillCharacterSheetPdfTemplate(base64Template, fieldValues, attackOverfl
       body = body.slice(0, contentsBlockIdx) + contentsBlockNew + body.slice(contentsBlockIdx + contentsBlock.length);
     }
   }
+
+  // Local patch (2026-12-17): portrait on page 2.
+  if (portraitBinary) body = addPortraitToPdfBody(body, portraitBinary);
 
   const offsets = {};
   let maxObjNum = 0;
@@ -17635,7 +17833,110 @@ class OverviewTracker extends MarkdownRenderChild {
     const deathFailures = [fm.death_save_fail_1, fm.death_save_fail_2, fm.death_save_fail_3].filter(Boolean).length;
 
     const currency = inventoryFm.currency || {};
-    const passivePerception = (fm.senses_list || []).find((s) => s && s.name === "Passive Perception");
+    // Local patch (2026-12-17): senses_list lives in the Abilities file, not
+    // the main note, so this always fell back to 10.
+    const passivePerception = (abFm.senses_list || fm.senses_list || []).find((s) => s && s.name === "Passive Perception");
+
+    // ---- Local patch (2026-12-17): fuller export, closer to D&D Beyond's ----
+    const readCompanionFm = (kind) => {
+      const f = fm.data_id ? this.app.vault.getAbstractFileByPath(`${SHARED_FOLDER}/${fm.data_id}/${kind}.md`) : null;
+      return (f && (this.app.metadataCache.getFileCache(f) || {}).frontmatter) || {};
+    };
+    const bgFm = readCompanionFm("Background");
+    const notesFm = readCompanionFm("Notes");
+    const featureList = (featuresFm.limited_uses || []).filter((f) => f && String(f.name || "").trim());
+
+    // Proficiencies box: armor, weapons, tools, then languages.
+    const profBreakdown = computeAutomaticProficiencies(fm, abFm, featureList);
+    const toolNames = new Set(profBreakdown.tools.map((t) => t.name));
+    for (const f of featureList) {
+      const tm = /^Tool Proficiency:\s*(.+)$/.exec(f.name);
+      if (tm) toolNames.add(tm[1].trim());
+    }
+    const profLines = [
+      ["ARMOR", profBreakdown.armor.map((a) => a.name)],
+      ["WEAPONS", profBreakdown.weapons.map((w) => w.name)],
+      ["TOOLS", [...toolNames].sort((a, b) => a.localeCompare(b))],
+      ["LANGUAGES", abFm.languages_list || []],
+    ].filter(([, list]) => list.length).map(([label, list]) => `${label}: ${list.join(", ")}`);
+    const profsField = pdfFitField(profLines.join("\n"), PDF_BOX.profs, [8, 7, 6.5, 6]);
+
+    // Features & Traits: grouped like D&D Beyond (=== HEADER === then each
+    // feature), page 1 first, the rest on page 2's Additional Features & Traits.
+    // Tool proficiencies are left out (they're in the proficiencies box), and so
+    // are "Parent: Child" rows whose parent feature already describes them.
+    const featureNames = new Set(featureList.map((f) => f.name));
+    const isChildRow = (f) => {
+      const i = f.name.indexOf(": ");
+      return i > 0 && featureNames.has(f.name.slice(0, i));
+    };
+    const shownFeatures = featureList.filter((f) => !/^Tool Proficiency:/.test(f.name) && !isChildRow(f));
+    const featureGroups = [
+      [`${(classNames[0] || "Class").toUpperCase()} FEATURES`, (f) => f.category === "Class Feature"],
+      [`${String(fm.race || "Species").toUpperCase()} TRAITS`, (f) => f.category === "Species Trait"],
+      ["FEATS", (f) => f.category === "Feat"],
+      ["OTHER", (f) => !["Class Feature", "Species Trait", "Feat"].includes(f.category)],
+    ];
+    const featureBlocks = [];
+    for (const [header, test] of featureGroups) {
+      const group = shownFeatures.filter(test);
+      if (!group.length) continue;
+      featureBlocks.push(`=== ${header} ===`);
+      for (const f of group) featureBlocks.push(`* ${f.name}.${f.description ? " " + String(f.description).replace(/\s*\n+\s*/g, " ") : ""}`);
+    }
+    if (bgFm.background_feature_name) {
+      featureBlocks.push(`=== ${String(abFm.background || "Background").toUpperCase()} FEATURE ===`);
+      featureBlocks.push(`* ${bgFm.background_feature_name}.${bgFm.background_feature_text ? " " + bgFm.background_feature_text : ""}`);
+    }
+    const featuresPage1 = pdfFillFlow(featureBlocks, PDF_BOX.features, 7);
+    const featuresPage2 = pdfFillFlow(featuresPage1.rest.length ? ["(continued from page 1)", ...featuresPage1.rest] : [], PDF_BOX.featTraits, 7);
+    if (featuresPage2.rest.length && featuresPage2.field) featuresPage2.field.text += " ... (more on the Features tab)";
+
+    // Equipment with weights and a carried total; overflow goes to Treasure.
+    const inventoryItems = (inventoryFm.inventory_list || []).filter((it) => it && String(it.name || "").trim());
+    const equipmentBlocks = inventoryItems
+      .filter((it) => !(it.equipped && attackedItemNames.has(String(it.name || "").toLowerCase().trim())))
+      .map((it) => {
+        const qty = Number(it.qty) || 1;
+        const w = parseFloat(it.weight);
+        const wt = Number.isFinite(w) && w > 0 ? ` (${+(w * qty).toFixed(2)} lb)` : "";
+        return `${qty > 1 ? qty + "x " : ""}${it.name}${it.equipped ? " [E]" : ""}${wt}`;
+      });
+    equipmentBlocks.push(`Carried: ${+computeCarriedWeight(inventoryItems).toFixed(2)} lb`);
+    const equipmentFlow = pdfFillFlow(equipmentBlocks, PDF_BOX.equipment, 7);
+    const treasureField = equipmentFlow.rest.length
+      ? pdfFitField(`EQUIPMENT (continued): ${equipmentFlow.rest.join(", ")}`, PDF_BOX.treasure, [8, 7, 6.5, 6])
+      : null;
+
+    // Backstory: Notes tab field first, else the note's own Backstory section.
+    let backstoryText = cleanMarkdownForPdf(notesFm.backstory || "");
+    if (!backstoryText) {
+      try {
+        backstoryText = extractBackstoryFromNote(await this.app.vault.cachedRead(file));
+      } catch (e) {
+        backstoryText = "";
+      }
+    }
+    const backstoryField = pdfFitField(backstoryText, PDF_BOX.backstory, [8, 7, 6.5, 6, 5.5]);
+
+    const allyNames = (notesFm.allies || []).map(pdfLinkName).filter(Boolean);
+    const orgNames = (notesFm.organizations || []).map(pdfLinkName).filter(Boolean);
+    const alliesText = [
+      orgNames.length ? `ORGANIZATIONS: ${orgNames.join(", ")}` : "",
+      allyNames.length ? `ALLIES: ${allyNames.join(", ")}` : "",
+    ].filter(Boolean).join("\n\n");
+
+    // Portrait (JPEG only; the PDF can embed those as-is).
+    let portraitBinary = null;
+    try {
+      const portraitLink = pdfLinkName(fm.portrait || "") ? String(fm.portrait).replace(/^\[\[|\]\]$/g, "").split("|")[0] : String(fm.cover || "");
+      const portraitFile = portraitLink ? this.app.metadataCache.getFirstLinkpathDest(portraitLink, file.path) || this.app.vault.getAbstractFileByPath(portraitLink) : null;
+      if (portraitFile instanceof TFile && /^(jpe?g)$/i.test(portraitFile.extension)) {
+        portraitBinary = Buffer.from(await this.app.vault.readBinary(portraitFile)).toString("binary");
+      }
+    } catch (e) {
+      portraitBinary = null;
+    }
 
     // ---- Backstory: this template has no structured place for Age/
     // Height/Weight/Eyes/Skin/Hair/Personality Traits/Ideals/Bonds/Flaws/
@@ -17649,6 +17950,21 @@ class OverviewTracker extends MarkdownRenderChild {
 
     const spellStats = computeSpellcastingStats(fm, abFm);
     const slotInfo = computeSpellSlotsForExport(fm, abFm, spellsFm);
+
+    // Local patch (2026-12-17): no spellcasting class, but a feature that casts
+    // (e.g. Innkeeper's Magic: "Charisma is your spellcasting ability") fills
+    // the page 3 header instead of leaving it blank.
+    let featureCasting = null;
+    if (!spellStats.spellAbilityKey) {
+      for (const f of featureList) {
+        const cm = /\b(Strength|Dexterity|Constitution|Intelligence|Wisdom|Charisma) is your spellcasting ability/i.exec(String(f.description || ""));
+        if (!cm) continue;
+        const key = Object.keys(PDF_ABILITY_FULL_NAMES).find((k) => PDF_ABILITY_FULL_NAMES[k].toLowerCase() === cm[1].toLowerCase());
+        const mod = parseSignedNumber(abFm[`${key}_mod`]);
+        featureCasting = { name: f.name, ability: PDF_ABILITY_FULL_NAMES[key], dc: String(8 + profBonus + mod), atk: formatSigned(profBonus + mod) };
+        break;
+      }
+    }
 
     // ---- Known spells, bucketed by level (0 = cantrips) and mapped onto
     // that level's PDF_SPELL_LEVEL_FIELDS row slots - "known" is treated
@@ -17717,15 +18033,30 @@ class OverviewTracker extends MarkdownRenderChild {
       "EP": String(currency.ep ?? 0),
       "GP": String(currency.gp ?? 0),
       "PP": String(currency.pp ?? 0),
-      "ProficienciesLang": (abFm.languages_list || []).join(", "),
+      "ProficienciesLang": profsField || "",
       // Equipment has no per-field /DA, so it was inheriting the AcroForm's
       // auto-fit default (font size 0) - with a short item list that picks
       // a huge font (measured ~14pt, overlapping the sheet's decorative
       // border). Pinned to an explicit fixed size instead (~30% smaller)
       // so it always renders at a normal, readable body-text size
       // regardless of how many items are on the list.
-      "Equipment": { text: equipmentText, fontSize: 9 },
-      "Features and Traits": featuresText,
+      "Equipment": equipmentFlow.field || { text: equipmentText, fontSize: 7 },
+      "Features and Traits": featuresPage1.field || "",
+      "Feat+Traits": featuresPage2.field || "",
+      "Treasure": treasureField || "",
+      "PersonalityTraits ": pdfFitField(bgFm.personality_traits, PDF_BOX.personality, [8, 7, 6.5, 6]) || "",
+      "Ideals": pdfFitField(bgFm.ideals, PDF_BOX.ideals, [8, 7, 6.5, 6]) || "",
+      "Bonds": pdfFitField(bgFm.bonds, PDF_BOX.bonds, [8, 7, 6.5, 6]) || "",
+      "Flaws": pdfFitField(bgFm.flaws, PDF_BOX.flaws, [8, 7, 6.5, 6]) || "",
+      "Age": pdfAsciiText(bgFm.age ?? ""),
+      "Height": pdfAsciiText(bgFm.height ?? ""),
+      "Weight": pdfAsciiText(bgFm.weight ?? ""),
+      "Eyes": pdfAsciiText(bgFm.eyes ?? ""),
+      "Skin": pdfAsciiText(bgFm.skin ?? ""),
+      "Hair": pdfAsciiText(bgFm.hair ?? ""),
+      "Backstory": backstoryField || "",
+      "Allies": pdfFitField(alliesText, PDF_BOX.allies, [8, 7, 6.5, 6]) || "",
+      "FactionName": orgNames[0] || "",
       // AttacksSpellcasting is deliberately left out of fieldValues (not
       // even set to "") - any overflow past the 3 dedicated weapon rows
       // is now drawn as real extra rows via attackOverflowRows below,
@@ -17735,10 +18066,10 @@ class OverviewTracker extends MarkdownRenderChild {
       // Backstory is likewise deliberately left out of fieldValues (not
       // even set to "") so the field stays completely empty on export,
       // per request.
-      "Spellcasting Class 2": spellStats.spellAbilityKey ? (slotInfo.spellcastingClassName || classNames.join(" / ")) : "",
-      "SpellcastingAbility 2": PDF_ABILITY_FULL_NAMES[spellStats.spellAbilityKey] || "",
-      "SpellSaveDC  2": spellStats.spellAbilityKey ? spellStats.dcValueStr : "",
-      "SpellAtkBonus 2": spellStats.spellAbilityKey ? spellStats.atkValueStr : "",
+      "Spellcasting Class 2": spellStats.spellAbilityKey ? (slotInfo.spellcastingClassName || classNames.join(" / ")) : (featureCasting ? featureCasting.name : ""),
+      "SpellcastingAbility 2": PDF_ABILITY_FULL_NAMES[spellStats.spellAbilityKey] || (featureCasting ? featureCasting.ability : ""),
+      "SpellSaveDC  2": spellStats.spellAbilityKey ? spellStats.dcValueStr : (featureCasting ? featureCasting.dc : ""),
+      "SpellAtkBonus 2": spellStats.spellAbilityKey ? spellStats.atkValueStr : (featureCasting ? featureCasting.atk : ""),
     };
 
     for (const save of PDF_SAVE_FIELDS) {
@@ -17792,7 +18123,7 @@ class OverviewTracker extends MarkdownRenderChild {
       }
     }
 
-    const pdfBytes = fillCharacterSheetPdfTemplate(CHAR_SHEET_PDF_TEMPLATE_B64, fieldValues, attackOverflowRows);
+    const pdfBytes = fillCharacterSheetPdfTemplate(CHAR_SHEET_PDF_TEMPLATE_B64, fieldValues, attackOverflowRows, portraitBinary);
     return { pdfBytes, characterName, fileSuffix: "", label: "character sheet" };
   }
 

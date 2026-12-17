@@ -17921,12 +17921,21 @@ class OverviewTracker extends MarkdownRenderChild {
       const tm = /^Tool Proficiency:\s*(.+)$/.exec(f.name);
       if (tm) toolNames.add(tm[1].trim());
     }
+    // The sheet has one passive box (Perception); the others lead this box,
+    // as D&D Beyond shows all three.
+    const otherPassives = (Array.isArray(abFm.senses_list) ? abFm.senses_list : [])
+      .map((s) => ({ m: /^Passive\s+(.+)$/i.exec(String((s && s.name) || "").trim()), value: s && s.value }))
+      .filter(({ m, value }) => m && !/^perception$/i.test(m[1]) && String(value ?? "").trim() !== "")
+      .map(({ m, value }) => `${m[1]} ${value}`)
+      .sort((a, b) => a.localeCompare(b));
+    // One "=== HEADER ===" line per group, then its items, like D&D Beyond.
     const profLines = [
+      ["PASSIVES", otherPassives],
       ["ARMOR", profBreakdown.armor.map((a) => a.name)],
       ["WEAPONS", profBreakdown.weapons.map((w) => w.name)],
       ["TOOLS", [...toolNames].sort((a, b) => a.localeCompare(b))],
       ["LANGUAGES", abFm.languages_list || []],
-    ].filter(([, list]) => list.length).map(([label, list]) => `${label}: ${list.join(", ")}`);
+    ].filter(([, list]) => list.length).flatMap(([label, list]) => [`=== ${label} ===`, list.join(", ")]);
     const profsField = pdfFitField(profLines.join("\n"), PDF_BOX.profs, [8, 7, 6.5, 6]);
 
     // Features & Traits: grouped like D&D Beyond (=== HEADER === then each
@@ -17971,7 +17980,12 @@ class OverviewTracker extends MarkdownRenderChild {
         return `${qty > 1 ? qty + "x " : ""}${it.name}${it.equipped ? " [E]" : ""}${wt}`;
       });
     equipmentBlocks.push(`Carried: ${+computeCarriedWeight(inventoryItems).toFixed(2)} lb`);
-    const equipmentFlow = pdfFillFlow(equipmentBlocks, PDF_BOX.equipment, 7);
+    // Shrink the type until the list fits; only past 5pt does it spill.
+    let equipmentFlow;
+    for (const size of [7, 6.5, 6, 5.5, 5]) {
+      equipmentFlow = pdfFillFlow(equipmentBlocks, PDF_BOX.equipment, size);
+      if (!equipmentFlow.rest.length) break;
+    }
     const treasureField = equipmentFlow.rest.length
       ? pdfFitField(`EQUIPMENT (continued): ${equipmentFlow.rest.join(", ")}`, PDF_BOX.treasure, [8, 7, 6.5, 6])
       : null;

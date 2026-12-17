@@ -13193,6 +13193,22 @@ function gatherDeloafData(app, mainFile) {
   }
   const spellFileOf = makeSpellFileResolver(app, mainFile.path);
   const seenSpells = new Set();
+  // A spell granted by a feature (an "Innkeeper's Magic: Unseen Servant" row,
+  // or, with no spellcasting class, a feature whose text names the spell) is
+  // credited to that feature instead of the class.
+  const featureRows = (featuresFm.limited_uses || []).filter((f) => f && String(f.name || "").trim());
+  const spellSourceOf = (spellName) => {
+    const n = String(spellName).toLowerCase();
+    for (const f of featureRows) {
+      const i = f.name.indexOf(": ");
+      if (i > 0 && f.name.slice(i + 2).trim().toLowerCase() === n) return f.name.slice(0, i).trim();
+    }
+    if (!spellStats.spellAbilityKey) {
+      const f = featureRows.find((r) => r.name.indexOf(": ") === -1 && String(r.description || "").toLowerCase().includes(n));
+      if (f) return f.name.trim();
+    }
+    return castingClass;
+  };
   for (const link of spellsFm.spells || []) {
     const target = atlasLinkTarget(link);
     if (!target) continue;
@@ -13213,16 +13229,18 @@ function gatherDeloafData(app, mainFile) {
     const ritual = s.Ritual === true || /ritual/i.test(pick("Casting Time"));
     const details = [deloafCastingTime(pick("Casting Time", "casting_time")).replace(/\s*or Ritual$/i, ""), conc ? "Conc." : "", ritual ? "Ritual" : ""].filter(Boolean).join(" · ");
     const hit = atlasHitDC(s["Attack / Save"], spellStats);
+    const spellName = sf ? sf.basename : target.split("/").pop().replace(/\.md$/i, "");
     spellRows.push({
       sortLevel: lvl,
       level: lvl === 50 ? "" : lvl === 0 ? "C" : String(lvl),
-      name: `${sf ? sf.basename : target.split("/").pop()}${details ? ` · ${details}` : ""}`,
+      spellName,
+      name: `${spellName}${details ? ` · ${details}` : ""}`,
       range: pick("Range / Area", "Range").replace(/\s*\(.*?\)\s*$/, ""),
       atk: hit === "–" ? "" : hit,
       verbal: comps.some((c) => /^(V|VERBAL)\b/.test(c)),
       somatic: comps.some((c) => /^(S|SOMATIC)\b/.test(c)),
       material: comps.some((c) => /^(M|MATERIAL)\b/.test(c)),
-      source: castingClass,
+      source: spellSourceOf(spellName),
       prepared: true,
     });
     // upcast copies at each higher slot level, like the Spells tab's ↑ rows
@@ -13242,6 +13260,23 @@ function gatherDeloafData(app, mainFile) {
 
   // actions by kind; "Other" (Channel Divinity...) become ability rows
   const acts = { action: [], bonus_action: [], reaction: [] };
+  const featureNameSet = new Set(featureRows.map((f) => f.name.trim().toLowerCase()));
+  // A "Feature: Spell" row adds its uses to that spell's own row instead.
+  const listedSpellFor = (name) => {
+    const i = name.indexOf(": ");
+    if (i <= 0) return null;
+    const target = name.slice(i + 2).trim().toLowerCase();
+    return spellRows.find((r) => r.spellName && r.spellName.toLowerCase() === target) || null;
+  };
+  const mergeIntoSpellRow = (row) => {
+    const spell = listedSpellFor(row.name);
+    if (!spell) return false;
+    if (row.uses) spell.name = `${spell.spellName} (${row.uses})${spell.name.slice(spell.spellName.length)}`;
+    return true;
+  };
+  // A row with no uses that only mirrors a feature (a hand-added "Sneak
+  // Attack (Melee)") is already in Features.
+  const mirrorsFeature = (row) => !row.uses && featureNameSet.has(row.name.replace(/\s*\(.*\)\s*$/, "").trim().toLowerCase());
   const abilityRows = [];
   for (const a of actionsFm.actions_list || []) {
     if (!a || !String(a.name || "").trim()) continue;
@@ -13257,6 +13292,7 @@ function gatherDeloafData(app, mainFile) {
     if (t === "bonus action") acts.bonus_action.push(row);
     else if (t === "reaction") acts.reaction.push(row);
     else if (t === "action") acts.action.push(row);
+    else if (mergeIntoSpellRow(row) || mirrorsFeature(row)) continue;
     else abilityRows.push({ sortLevel: 99, level: "", name: `${row.name}${row.uses ? ` (${row.uses})` : ""}`, range: row.range, atk: row.atk, source: castingClass, prepared: false });
   }
   // limited-use features not already shown as an action
@@ -13266,8 +13302,10 @@ function gatherDeloafData(app, mainFile) {
     if (!f || !String(f.name || "").trim()) continue;
     const name = String(f.name).trim();
     const cat = String(f.category || "");
-    features.push({ name, uses: deloafUses(f), desc: String(f.description || "").replace(/\s+/g, " ").trim(), category: cat });
-    if ((Number(f.max) || 0) > 0 && !shown.has(name.toLowerCase())) {
+    // Tools already show under Training & Proficiencies, granted spells in the spell list.
+    const listedElsewhere = /^tool proficiency:/i.test(name) || !!listedSpellFor(name);
+    if (!listedElsewhere) features.push({ name, uses: deloafUses(f), desc: String(f.description || "").replace(/\s+/g, " ").trim(), category: cat });
+    if ((Number(f.max) || 0) > 0 && !shown.has(name.toLowerCase()) && !listedSpellFor(name)) {
       const source = /species/i.test(cat) ? String(fm.race || "Species") : /feat/i.test(cat) ? "Feat" : castingClass;
       abilityRows.push({ sortLevel: 99, level: "", name: `${name} (${deloafUses(f)})`, range: "", atk: "", source, prepared: false });
     }
@@ -13336,6 +13374,8 @@ function buildDeloafFieldValues(d, extended) {
   set("ideal", bgFm.ideals);
   set("bond", bgFm.bonds);
   set("flaw", bgFm.flaws);
+  // Free-text personality traits go on the three "I always" lines.
+  wrapHelvetica(bgFm.personality_traits, 200, 7).slice(0, 3).forEach((ln, i) => set(`trait_${i + 1}_verb`, ln));
   // abilities, saves
   const keys = ["str", "dex", "con", "int", "wis", "cha"];
   for (const k of keys) {
@@ -13401,6 +13441,15 @@ function buildDeloafFieldValues(d, extended) {
     set("spell_mod", d.spellStats.modValueStr);
     set("spell_save_dc", d.spellStats.dcValueStr);
     set("spell_attack_bonus", d.spellStats.atkValueStr);
+  } else if (d.spellRows.length && d.spellsFm.spell_save_dc) {
+    // No spellcasting class, but spells from a feature (Innkeeper's Magic):
+    // use the Spells tab's own numbers and the ability the feature names.
+    const featureText = ((d.features || []).map((f) => f.desc).join(" "));
+    const ab = /\b(Strength|Dexterity|Constitution|Intelligence|Wisdom|Charisma) is your spellcasting ability/i.exec(featureText);
+    if (ab) set("spell_ability", ab[1].slice(0, 3).toUpperCase());
+    set("spell_mod", d.spellsFm.spellcasting_modifier);
+    set("spell_save_dc", d.spellsFm.spell_save_dc);
+    set("spell_attack_bonus", d.spellsFm.spell_attack_bonus);
   }
   try {
     const slotInfo = computeSpellSlotsForExport(fm, abFm, companionFmForExport(d));

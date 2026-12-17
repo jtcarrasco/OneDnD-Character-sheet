@@ -13619,7 +13619,9 @@ class PdfSheetChooserModal extends Modal {
     }
     if (!pdfjs && typeof window !== "undefined") pdfjs = window.pdfjsLib || null;
     if (!pdfjs || typeof pdfjs.getDocument !== "function") return false;
-    const doc = await pdfjs.getDocument({ data: bytes.slice() }).promise;
+    // a real copy: pdf.js moves what it gets to its worker, and Buffer.slice()
+    // would hand over the bytes the export still has to save
+    const doc = await pdfjs.getDocument({ data: new Uint8Array(bytes) }).promise;
     const cssWidth = Math.max(300, pagesEl.clientWidth - 16);
     const dpr = Math.min(2.5, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
     const canvases = [];

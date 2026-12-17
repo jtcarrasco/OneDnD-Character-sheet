@@ -17005,10 +17005,12 @@ function addPortraitToPdfBody(body, portrait) {
   const contentText = `${contentObj} 0 obj\n<<\n  /Length ${ops.length}\n>>\nstream\n${ops}\nendstream\nendobj\n`;
   const contentsOld = "  /Contents 403 0 R\n";
   const xobjOld = "    /XObject <<\n      /Fm0 412 0 R\n    >>";
-  if (body.indexOf(contentsOld) === -1 || body.indexOf(xobjOld) === -1) return body;
+  if (body.indexOf(contentsOld) === -1 || body.indexOf(xobjOld) === -1) return null;
   body = body.replace(contentsOld, `  /Contents [\n    403 0 R\n    ${contentObj} 0 R\n  ]\n`);
   body = body.replace(xobjOld, `    /XObject <<\n      /Fm0 412 0 R\n      /PortraitImg ${imgObj} 0 R\n    >>`);
-  return body + imgText + contentText;
+  // The image's raw bytes are never regex-scanned for "N 0 obj": the caller
+  // appends them after its xref scan, at the offsets given here.
+  return { body, appended: imgText + contentText, objects: [{ num: imgObj, at: 0 }, { num: contentObj, at: imgText.length }] };
 }
 
 function fillCharacterSheetPdfTemplate(base64Template, fieldValues, attackOverflowRows, portraitBinary) {
@@ -17108,8 +17110,9 @@ function fillCharacterSheetPdfTemplate(base64Template, fieldValues, attackOverfl
     }
   }
 
-  // Local patch (2026-12-17): portrait on page 2.
-  if (portraitBinary) body = addPortraitToPdfBody(body, portraitBinary);
+  // Local patch (2026-12-17): portrait on page 2, appended after the scan below.
+  const portraitAdd = portraitBinary ? addPortraitToPdfBody(body, portraitBinary) : null;
+  if (portraitAdd) body = portraitAdd.body;
 
   const offsets = {};
   let maxObjNum = 0;
@@ -17128,6 +17131,15 @@ function fillCharacterSheetPdfTemplate(base64Template, fieldValues, attackOverfl
   const catalogMatch = body.match(/(\d+) 0 obj(?:(?!endobj)[\s\S])*?\/Type\s*\/Catalog/);
   if (!catalogMatch) throw new Error("PDF template is missing its /Catalog object.");
   const rootObjNum = parseInt(catalogMatch[1], 10);
+
+  if (portraitAdd) {
+    const base = body.length;
+    for (const o of portraitAdd.objects) {
+      offsets[o.num] = base + o.at;
+      if (o.num > maxObjNum) maxObjNum = o.num;
+    }
+    body += portraitAdd.appended;
+  }
 
   const xrefStart = body.length;
   let xref = `xref\n0 ${maxObjNum + 1}\n0000000000 65535 f \n`;

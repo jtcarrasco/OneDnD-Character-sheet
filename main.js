@@ -17895,10 +17895,9 @@ class OverviewTracker extends MarkdownRenderChild {
     // Local patch (2026-12-17): attacks come before non-attack actions in the
     // overflow rows, so a 4th weapon is never lost in the "+N more" line.
     const overflowActions = (actionsFm.actions_list || []).filter((a) => a && !weaponRowEntries.has(a));
-    const attackOverflowRows = planAttackOverflowRows([
-      ...overflowActions.filter((a) => a.hit || a.damage),
-      ...overflowActions.filter((a) => !(a.hit || a.damage)),
-    ]);
+    // Attacks only, as on D&D Beyond's sheet: actions with no to-hit or
+    // damage (Cunning Action, utility spells) are already in Features & Traits.
+    const attackOverflowRows = planAttackOverflowRows(overflowActions.filter((a) => a.hit || a.damage));
 
     // Equipment: everything in the inventory EXCEPT an item that's both
     // equipped and already shown as an attack above (matched by name,

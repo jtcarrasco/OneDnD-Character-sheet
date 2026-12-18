@@ -16876,6 +16876,10 @@ function pdfSafeFieldText(value) {
 // Box sizes (width, height in PDF points) of the template's free-text fields,
 // measured from their /Rect. Used to pick a font size that fits, and to carry
 // overflow (features, equipment) onto page 2 instead of cutting it off.
+// Passives in the order D&D Beyond lists them; unknown names sort first.
+const PDF_PASSIVE_ORDER = ["perception", "investigation", "insight"];
+// White-fill over page 1's Passive Wisdom (Perception) box (PDF space).
+const PDF_PASSIVE_COVER_OPS = "q 1 g 25.5 177.5 182.5 30.2 re f Q";
 const PDF_BOX = {
   features: [165.1, 369.6], featTraits: [353.6, 204.5], equipment: [119.8, 162.7],
   treasure: [353.6, 152.3], backstory: [164.4, 370.1], personality: [152.8, 48.6],
@@ -17163,6 +17167,21 @@ function fillCharacterSheetPdfTemplate(base64Template, fieldValues, attackOverfl
     if (contentsBlockIdx !== -1) {
       const contentsBlockNew = `  /Contents [\n    376 0 R\n    378 0 R\n    380 0 R\n    382 0 R\n    384 0 R\n    386 0 R\n    388 0 R\n    390 0 R\n    ${contentObjNum} 0 R\n  ]`;
       body = body.slice(0, contentsBlockIdx) + contentsBlockNew + body.slice(contentsBlockIdx + contentsBlock.length);
+    }
+  }
+
+  // Paint out page 1's Passive Wisdom box: its passives are listed with the
+  // proficiencies instead.
+  {
+    let maxObj = 0;
+    const re = /(?:^|[\r\n])(\d+) 0 obj\b/g;
+    let m;
+    while ((m = re.exec(body))) maxObj = Math.max(maxObj, parseInt(m[1], 10));
+    const coverObj = maxObj + 1;
+    const page1Last = "    390 0 R\n";
+    if (body.split(page1Last).length === 2) {
+      body += `${coverObj} 0 obj\n<<\n  /Length ${PDF_PASSIVE_COVER_OPS.length}\n>>\nstream\n${PDF_PASSIVE_COVER_OPS}\nendstream\nendobj\n`;
+      body = body.replace(page1Last, `${page1Last}    ${coverObj} 0 R\n`);
     }
   }
 
@@ -17903,7 +17922,6 @@ class OverviewTracker extends MarkdownRenderChild {
     const currency = inventoryFm.currency || {};
     // Local patch (2026-12-17): senses_list lives in the Abilities file, not
     // the main note, so this always fell back to 10.
-    const passivePerception = (abFm.senses_list || fm.senses_list || []).find((s) => s && s.name === "Passive Perception");
 
     // ---- Local patch (2026-12-17): fuller export, closer to D&D Beyond's ----
     const readCompanionFm = (kind) => {
@@ -17921,13 +17939,14 @@ class OverviewTracker extends MarkdownRenderChild {
       const tm = /^Tool Proficiency:\s*(.+)$/.exec(f.name);
       if (tm) toolNames.add(tm[1].trim());
     }
-    // The sheet has one passive box (Perception); the others lead this box,
-    // as D&D Beyond shows all three.
+    // All three passives lead this box (the sheet's own Passive Wisdom box
+    // only fits one, so it is painted out).
     const otherPassives = (Array.isArray(abFm.senses_list) ? abFm.senses_list : [])
       .map((s) => ({ m: /^Passive\s+(.+)$/i.exec(String((s && s.name) || "").trim()), value: s && s.value }))
-      .filter(({ m, value }) => m && !/^perception$/i.test(m[1]) && String(value ?? "").trim() !== "")
-      .map(({ m, value }) => `${m[1]} ${value}`)
-      .sort((a, b) => a.localeCompare(b));
+      .filter(({ m, value }) => m && String(value ?? "").trim() !== "")
+      .map(({ m, value }) => ({ name: m[1], text: `${m[1]} ${value}` }))
+      .sort((a, b) => PDF_PASSIVE_ORDER.indexOf(a.name.toLowerCase()) - PDF_PASSIVE_ORDER.indexOf(b.name.toLowerCase()))
+      .map((p) => p.text);
     // One "=== HEADER ===" line per group, then its items, like D&D Beyond.
     const profLines = [
       ["PASSIVES", otherPassives],
@@ -18109,7 +18128,7 @@ class OverviewTracker extends MarkdownRenderChild {
       // whatever moment the PDF happened to be exported.
       "HDTotal": String(level),
       "HD": hitDiceStr,
-      "Passive": String((passivePerception && passivePerception.value) ?? 10),
+      "Passive": "",
       "CP": String(currency.cp ?? 0),
       "SP": String(currency.sp ?? 0),
       "EP": String(currency.ep ?? 0),
